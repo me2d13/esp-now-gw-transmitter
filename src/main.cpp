@@ -2,66 +2,42 @@
 #include <WiFi.h>
 #include <ArduinoJson.h>
 #include "config.h"
-#include "crypto.h"
 #include "logger.h"
 #include "serial_handler.h"
 #include "espnow_handler.h"
 #include "wifi_web_handler.h"
 #include "led_handler.h"
 #include "button_handler.h"
-
-// Software watchdog
-unsigned long lastLoopTime = 0;
+#include "health.h"
 
 // Timing variables
 unsigned long lastHeartbeatMillis = 0;
 
-// Feed the software watchdog from other files
-void feedWatchdog() {
-  lastLoopTime = millis();
-}
-
 void setup() {
-  // IMPORTANT: Load custom MAC address FIRST, before any WiFi initialization
-  // This must be done before WiFi.mode() is called anywhere
-  loadCustomMacAddress();
-  
-  // Initialize LED handler
-  setupLed();
-  
-  // Initialize crypto
-  setupCrypto();
-  
-  // Initialize serial communication
+  // Serial first, so that every following step is logged. It does not touch the radio.
   setupSerial();
-  
-  // Initialize Wi-Fi & Web Server Mode (switches to ESP-NOW after timeout/command)
-  setupWifiWeb();
+  healthBegin();
 
-  // Initialize mode-toggle button
+  // Must happen before WiFi.mode() is called anywhere else
+  loadCustomMacAddress();
+
+  setupLed();
+  setupEspNowQueue();
+
+  // Start in Wi-Fi mode (switches to ESP-NOW after timeout, command or first gate command)
+  setupWifiWeb();
   setupButton();
-  
-  // Initialize watchdog
-  lastLoopTime = millis();
+  healthStartWatchdog();
 }
 
 void loop() {
   unsigned long currentMillis = millis();
-  
-  
-  // Software watchdog - check if loop is running
-  if (currentMillis - lastLoopTime > WATCHDOG_TIMEOUT_S * 1000UL) {
-    logPrintln("[TRANS] ERROR: Watchdog timeout - system appears hung");
-    logPrintln("[TRANS] Rebooting...");
-    Serial.flush();
-    getUART2().flush();
-    delay(100);
-    ESP.restart();
-  }
-  lastLoopTime = currentMillis;
 
   // Handle Wi-Fi mode state machine (OTA and timeout checks)
   handleWifiWeb();
+
+  // Radio messages and delivery results, collected by the Wi-Fi task
+  handleEspNow();
 
   // Poll mode-toggle button
   handleButton();

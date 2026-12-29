@@ -38,7 +38,7 @@ void setDryRunMode(bool enable);
 // Get the remaining seconds in Wi-Fi mode (-1 if infinite/dry-run)
 int32_t getRemainingWifiTimeSec();
 
-// Feed the software watchdog to prevent reboots during long blocking operations like OTA
-void feedWatchdog();
+// True while firmware is being uploaded from the browser or a restart is pending
+bool isUpdateRunning();
 
 #endif // WIFI_WEB_HANDLER_H

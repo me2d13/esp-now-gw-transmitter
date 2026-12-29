@@ -4,11 +4,14 @@
 #include "logger.h"
 #include "wifi_web_handler.h"
 #include <WiFi.h>
+#include "health.h"
+#include "lineReader.h"
+#include "mac_address.h"
 
 #define SERIAL_BUFFER_SIZE 500
 
-// Serial message buffer
-static char serialMessageBuffer[SERIAL_BUFFER_SIZE];
+static LineReader<SERIAL_BUFFER_SIZE> serialLine;
+static uint32_t serialErrors = 0; // broken lines from the gateway, reported by the ping command
 
 // JSON document for parsed messages
 static JsonDocument doc;
@@ -25,39 +28,39 @@ void setupSerial() {
   logPrintln(WHO_AM_I);
 }
 
+// Errors are only printed on USB. Logging them to the gateway could loop forever if the
+// two data wires pick up each other's signal.
+static bool parseSerialMessage(const char* line) {
+  if (line[0] == '\0') return false;
+  Serial.print("[TRANS] Message received from GW on serial: ");
+  Serial.println(line);
+
+  doc.clear();
+  DeserializationError error = deserializeJson(doc, line);
+  if (error) {
+    serialErrors++;
+    Serial.print(F("[TRANS] deserializeJson() failed: "));
+    Serial.println(error.c_str());
+    return false;
+  }
+
+  // Silently ignore echoed messages of our own outgoing transmissions
+  return doc["type"].isNull();
+}
+
 bool readSerialMessage() {
-  // Read from UART2 (MQTT module connection)
   HardwareSerial& uart = getUART2();
-  
-  if (uart.available() > 0) {
-    // Clear buffer before reading to avoid leftover data
-    memset(serialMessageBuffer, 0, SERIAL_BUFFER_SIZE);
-    
-    // Read the incoming message
-    size_t bytesRead = uart.readBytesUntil('\n', serialMessageBuffer, SERIAL_BUFFER_SIZE - 1);
-    serialMessageBuffer[bytesRead] = '\0'; // Ensure null termination
-    
-    // Print to USB serial only (to prevent infinite loopback logging)
-    Serial.print("[TRANS] Message received from GW on serial: ");
-    Serial.println(serialMessageBuffer);
-    
-    // Clear previous JSON document
-    doc.clear();
-    
-    // Parse the message as JSON
-    DeserializationError error = deserializeJson(doc, serialMessageBuffer);
-    if (error) {
-      Serial.print(F("[TRANS] deserializeJson() failed: "));
-      Serial.println(error.c_str());
-      return false;
+  while (uart.available() > 0) {
+    switch (serialLine.feed((char)uart.read())) {
+      case LineReader<SERIAL_BUFFER_SIZE>::Result::Line:
+        return parseSerialMessage(serialLine.text());
+      case LineReader<SERIAL_BUFFER_SIZE>::Result::TooLong:
+        serialErrors++;
+        Serial.println("[TRANS] Message from GW too long, skipped");
+        return false;
+      case LineReader<SERIAL_BUFFER_SIZE>::Result::Pending:
+        break;
     }
-    
-    // Silently ignore echoed messages of our own outgoing transmissions
-    if (!doc["type"].isNull()) {
-      return false;
-    }
-    
-    return true;
   }
   return false;
 }
@@ -66,7 +69,6 @@ JsonDocument& getSerialDoc() {
   return doc;
 }
 
-// Handle command messages (ping, reset, set-mac, get-mac)
 // Handle command messages (ping, reset, set-mac, get-mac)
 static void handleCommandMessage(const char* command) {
   if (strcmp(command, "ping") == 0) {
@@ -81,7 +83,8 @@ static void handleCommandMessage(const char* command) {
     logPrint(String(getEspNowPeerCount()));
     logPrint(", Free Heap: ");
     logPrint(String(ESP.getFreeHeap()));
-    logPrintln(" bytes");
+    logPrintf(" bytes, Mode: %s, Serial errors: %u, Version: %s, Last reset: %s\n",
+              getCurrentState() == STATE_WIFI ? "Wi-Fi" : "ESP-NOW", (unsigned)serialErrors, SW_VERSION, healthResetReason());
 
     // Gateway response
     JsonDocument resp;
@@ -138,7 +141,8 @@ static void handleCommandMessage(const char* command) {
     }
     
     const char* newMac = doc["value"];
-    if (newMac == nullptr || strlen(newMac) != 12) {
+    uint8_t macBytes[6];
+    if (!parseMacAddress(newMac, macBytes)) {
       logPrintln("[TRANS] ERROR: MAC address must be 12 hex characters (e.g., 'AABBCCDDEEFF')");
       
       JsonDocument resp;
@@ -148,16 +152,6 @@ static void handleCommandMessage(const char* command) {
       resp["message"] = "MAC address must be 12 hex characters (e.g., 'AABBCCDDEEFF')";
       sendGatewayMessage(resp);
       return;
-    }
-    
-    // Convert hex string to byte array
-    uint8_t macBytes[6];
-    for (int i = 0; i < 6; i++) {
-      char hex[3];
-      hex[0] = newMac[i * 2];
-      hex[1] = newMac[i * 2 + 1];
-      hex[2] = '\0';
-      macBytes[i] = strtol(hex, NULL, 16);
     }
     
     // Set the custom MAC address
@@ -241,12 +235,19 @@ void handleSerialMessage() {
     return;
   }
   
-  // Check if we are in Wi-Fi Mode
   if (getCurrentState() == STATE_WIFI) {
-    String msgStr;
-    serializeJson(messageObj, msgStr);
-    logPrintf("[DRY RUN] Would send to %s: %s\n", toField, msgStr.c_str());
-    return;
+    // Someone is waiting at the gate: end the start-up Wi-Fi window early. In Wi-Fi mode chosen
+    // by hand (button or web page) commands stay simulated, that mode is for testing.
+    const bool isGateCommand = !messageObj["push"].isNull() || !messageObj["state"].isNull();
+    if (isGateCommand && !isDryRunEnabled() && !isUpdateRunning()) {
+      logPrintln("[TRANS] Gate command received, leaving Wi-Fi mode early");
+      transitionToEspNow();
+    } else {
+      String msgStr;
+      serializeJson(messageObj, msgStr);
+      logPrintf("[DRY RUN] Would send to %s: %s\n", toField, msgStr.c_str());
+      return;
+    }
   }
   
   sendEspNowMessage(toField, messageObj);

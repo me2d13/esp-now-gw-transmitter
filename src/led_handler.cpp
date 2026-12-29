@@ -141,7 +141,7 @@ void updateLed() {
 
   // ── Built-in LED ─────────────────────────────────────────────────────────
   if (builtinFlashing) {
-    if (now >= builtinFlashExpMs) {
+    if ((long)(now - builtinFlashExpMs) >= 0) {
       builtinFlashing  = false;
       lastStepChangeMs = now;
       digitalWrite(ledPin, (currentStep % 2 == 0) ? LED_ON : LED_OFF);
@@ -173,7 +173,7 @@ void updateLed() {
   // ── WS2812 all LEDs: handle one-shot timed flashes ────────────────────────
   for (uint8_t i = 0; i < WS2812_NUM_LEDS; i++) {
     if (!stripFlashes[i].active) continue;
-    if (now >= stripFlashes[i].expirationMs) {
+    if ((long)(now - stripFlashes[i].expirationMs) >= 0) {
       stripFlashes[i].active = false;
       // Restore: LED 0 goes back to mode-flash colour, others go dark
       stripLeds[i] = (i == 0)

@@ -3,22 +3,30 @@
 #include "logger.h"
 #include "espnow_handler.h"
 #include "led_handler.h"
+#include "health.h"
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <ArduinoOTA.h>
 #include <Update.h>
-#include <Preferences.h>
 #include <ArduinoJson.h>
-
-#define NVS_NAMESPACE "espnow_gw"
-#define NVS_DRY_RUN_KEY "dry_run"
 
 // Global instances
 static AsyncWebServer server(80);
-static DeviceState currentState = STATE_WIFI;
-static bool dryRunMode = false;
-static unsigned long wifiTimeoutExpirationMs = 0;
-static Preferences prefs;
+static volatile DeviceState currentState = STATE_WIFI;
+static volatile bool dryRunMode = false;
+static volatile unsigned long wifiTimeoutExpirationMs = 0;
+static bool servicesRunning = false;   // web server and OTA listener, need a connection first
+static bool wifiWasConnected = false;  // since boot
+
+// Web handlers run in another task. They only set these, handleWifiWeb() acts on them.
+static volatile bool switchRequested = false;
+static volatile bool webUpdateRunning = false;
+static volatile bool restartRequested = false;
+static volatile unsigned long webUpdateLastDataMs = 0;
+static volatile unsigned long restartRequestedMs = 0;
+
+#define WEB_UPDATE_STALL_MS 20000 // browser gone during an upload
+#define MAX_BODY_SIZE 1024
 
 // HTML Content embedded as raw string literal
 static const char INDEX_HTML[] PROGMEM = R"rawliteral(
@@ -449,37 +457,47 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
-void setupWifiWeb() {
-  logPrintln("[TRANS] Starting Wi-Fi Setup Mode...");
-  
-  setLedPattern(LED_WIFI_MODE);
-  
-  // Set timeout timer
-  wifiTimeoutExpirationMs = millis() + WIFI_TIME_MS;
-
-  // Configure Wi-Fi STA mode (preserve custom MAC)
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  
-  logPrintf("[TRANS] Connecting to Wi-Fi SSID: %s\n", WIFI_SSID);
-  
-  // Non-blocking connection wait (up to 15 seconds)
-  // Feed watchdog here: this function can be called from loop() via transitionToWifi()
-  unsigned long startConnect = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startConnect < 15000) {
-    feedWatchdog();
-    delay(500);
-    logPrint(".");
+// Collect a request body, which can arrive in several pieces. The request frees _tempObject itself.
+static void collectBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+  if (index == 0 && total <= MAX_BODY_SIZE && request->_tempObject == nullptr) {
+    request->_tempObject = calloc(total + 1, 1);
   }
-  logPrintln();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    logPrintln("[TRANS] Wi-Fi connected successfully!");
-    logPrintf("[TRANS] IP Address: %s\n", WiFi.localIP().toString().c_str());
-  } else {
-    logPrintln("[TRANS] WARNING: Wi-Fi connection failed/timed out. Continuing in offline setup mode.");
+  if (request->_tempObject != nullptr && index + len <= total) {
+    memcpy((char*)request->_tempObject + index, data, len);
   }
-  // Setup Web Server Routes
+}
+
+static bool parseBody(AsyncWebServerRequest *request, JsonDocument &doc) {
+  const char *body = (const char*)request->_tempObject;
+  if (body == nullptr || deserializeJson(doc, body)) {
+    request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+    return false;
+  }
+  return true;
+}
+
+// Register web pages and OTA callbacks. Once per boot, they survive mode changes.
+static void registerHandlers() {
+  static bool registered = false;
+  if (registered) return;
+  registered = true;
+
+  ArduinoOTA.setHostname(WHO_AM_I);
+  ArduinoOTA.onStart([]() {
+    healthFeedWatchdog();
+    setLedPattern(LED_OTA_BLINK);
+    logPrintln("[TRANS] ArduinoOTA Update Start");
+  });
+  ArduinoOTA.onEnd([]() { logPrintln("[TRANS] ArduinoOTA Update End"); });
+  ArduinoOTA.onProgress([](unsigned int, unsigned int) {
+    // The whole update runs inside one loop() pass
+    healthFeedWatchdog();
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
+    logPrintf("[TRANS] ERROR: ArduinoOTA error %u\n", (unsigned)error);
+    setLedPattern(LED_WIFI_MODE);
+  });
+
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send(200, "text/html", INDEX_HTML);
   });
@@ -516,142 +534,147 @@ void setupWifiWeb() {
   });
 
   // REST API Endpoint to Toggle Dry Run Mode
-  server.on("/api/dry-run", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, 
-    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+  server.on("/api/dry-run", HTTP_POST, [](AsyncWebServerRequest *request) {
       JsonDocument jsonDoc;
-      DeserializationError error = deserializeJson(jsonDoc, data, len);
-      if (error) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-        return;
-      }
+      if (!parseBody(request, jsonDoc)) return;
       if (jsonDoc["enabled"].isNull()) {
         request->send(400, "application/json", "{\"error\":\"Missing 'enabled' parameter\"}");
         return;
       }
-      
-      bool enable = jsonDoc["enabled"];
-      setDryRunMode(enable);
+      setDryRunMode(jsonDoc["enabled"]);
       request->send(200, "application/json", "{\"status\":\"ok\"}");
-  });
+  }, NULL, collectBody);
 
   server.on("/api/switch-now", HTTP_POST, [](AsyncWebServerRequest *request) {
-    request->send(200, "application/json", "{\"status\":\"ok\"}");
     // Let response send before disconnecting
-    request->onDisconnect([]() {
-      transitionToEspNow();
-    });
+    request->onDisconnect([]() { switchRequested = true; });
+    request->send(200, "application/json", "{\"status\":\"ok\"}");
   });
 
-  // Raw JSON send endpoint – writes the POSTed JSON body directly to UART2
-  server.on("/api/send-raw", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL,
-    [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
-      // Validate it's parseable JSON
+  // Raw JSON send endpoint - writes the POSTed JSON body directly to UART2
+  server.on("/api/send-raw", HTTP_POST, [](AsyncWebServerRequest *request) {
       JsonDocument jsonDoc;
-      DeserializationError error = deserializeJson(jsonDoc, data, len);
-      if (error) {
-        request->send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
-        return;
-      }
-      // Re-serialize (compact) and write to UART2
-      String out;
-      serializeJson(jsonDoc, out);
-      getUART2().println(out);
-      logPrintf("[TRANS] Web -> UART2 raw send: %s\n", out.c_str());
+      if (!parseBody(request, jsonDoc)) return;
+      sendGatewayMessage(jsonDoc);
+      logPrintln("[TRANS] Web -> UART2 raw message sent");
       request->send(200, "application/json", "{\"status\":\"ok\"}");
-    });
+  }, NULL, collectBody);
 
   // Web OTA Handler
   server.on("/update", HTTP_POST, [](AsyncWebServerRequest *request) {
-    bool shouldReboot = !Update.hasError();
-    AsyncWebServerResponse *response = request->beginResponse(200, "text/plain", shouldReboot ? "OK" : "FAIL");
+    // isFinished() is only true after a complete and valid image
+    bool shouldReboot = Update.isFinished() && !Update.hasError();
+    webUpdateRunning = false;
+    AsyncWebServerResponse *response = request->beginResponse(shouldReboot ? 200 : 500, "text/plain", shouldReboot ? "OK" : "FAIL");
     response->addHeader("Connection", "close");
     request->send(response);
     if (shouldReboot) {
       logPrintln("[TRANS] OTA firmware flash successful. Rebooting...");
-      delay(500);
-      ESP.restart();
+      restartRequestedMs = millis();
+      restartRequested = true;
     }
   }, [](AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final) {
-    feedWatchdog();
+    webUpdateLastDataMs = millis();
     if (!index) {
-      setLedPattern(LED_OTA_BLINK);
+      webUpdateRunning = true;
       logPrintf("[TRANS] OTA Web Update Started: %s\n", filename.c_str());
-      // Shut down watchdog or feed it during update
+      Update.abort(); // left over from an interrupted upload
       if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
-        Update.printError(Serial);
+        logPrintf("[TRANS] ERROR: OTA Web Update: %s\n", Update.errorString());
       }
     }
-    if (!Update.hasError()) {
-      if (Update.write(data, len) != len) {
-        Update.printError(Serial);
-      }
+    if (Update.isRunning() && len > 0 && Update.write(data, len) != len) {
+      logPrintf("[TRANS] ERROR: OTA Web Update: %s\n", Update.errorString());
     }
-    if (final) {
+    if (final && Update.isRunning()) {
       if (Update.end(true)) {
-        logPrintf("[TRANS] OTA Web Update Completed: %u bytes\n", index + len);
+        logPrintf("[TRANS] OTA Web Update Completed: %u bytes\n", (unsigned)(index + len));
       } else {
-        Update.printError(Serial);
+        logPrintf("[TRANS] ERROR: OTA Web Update: %s\n", Update.errorString());
       }
     }
   });
+}
 
+void setupWifiWeb() {
+  logPrintln("[TRANS] Starting Wi-Fi Setup Mode...");
+  
+  setLedPattern(LED_WIFI_MODE);
+  wifiTimeoutExpirationMs = millis() + WIFI_TIME_MS;
+  switchRequested = false;
+  registerHandlers();
+
+  // Connect in the background, so gate commands are handled meanwhile (preserves custom MAC)
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  logPrintf("[TRANS] Connecting to Wi-Fi SSID: %s\n", WIFI_SSID);
+}
+
+static void startServices() {
+  servicesRunning = true;
+  wifiWasConnected = true;
+  logPrintf("[TRANS] Wi-Fi connected, IP Address: %s\n", WiFi.localIP().toString().c_str());
   server.begin();
-  logPrintln("[TRANS] HTTP server started on port 80");
-
-  // Setup ArduinoOTA (for network flashing via IDE/PlatformIO)
-  ArduinoOTA.setHostname(WHO_AM_I);
-  ArduinoOTA.onStart([]() {
-    feedWatchdog();
-    setLedPattern(LED_OTA_BLINK);
-    logPrintln("[TRANS] ArduinoOTA Update Start");
-  });
-  ArduinoOTA.onEnd([]() {
-    feedWatchdog();
-    logPrintln("\n[TRANS] ArduinoOTA Update End");
-  });
-  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    feedWatchdog();
-    logPrintf("[TRANS] ArduinoOTA Progress: %u%%\r", (progress / (total / 100)));
-  });
-  ArduinoOTA.onError([](ota_error_t error) {
-    logPrintf("[TRANS] ArduinoOTA Error[%u]: ", error);
-    if (error == OTA_AUTH_ERROR) logPrintln("Auth Failed");
-    else if (error == OTA_BEGIN_ERROR) logPrintln("Begin Failed");
-    else if (error == OTA_CONNECT_ERROR) logPrintln("Connect Failed");
-    else if (error == OTA_RECEIVE_ERROR) logPrintln("Receive Failed");
-    else if (error == OTA_END_ERROR) logPrintln("End Failed");
-  });
   ArduinoOTA.begin();
-  logPrintln("[TRANS] ArduinoOTA listener started");
+  logPrintln("[TRANS] HTTP server and ArduinoOTA listener started");
 }
 
 void handleWifiWeb() {
+  if (restartRequested && millis() - restartRequestedMs > 500) {
+    Serial.flush();
+    getUART2().flush();
+    ESP.restart();
+  }
+
   if (currentState != STATE_WIFI) return;
 
-  // Handle ArduinoOTA
-  ArduinoOTA.handle();
+  if (!servicesRunning && WiFi.status() == WL_CONNECTED) startServices();
+  if (servicesRunning) ArduinoOTA.handle();
 
-  // If dry run is active, timer is disabled
-  if (!dryRunMode) {
-    if (millis() >= wifiTimeoutExpirationMs) {
-      logPrintln("[TRANS] Wi-Fi Mode timeout expired. Auto-switching to ESP-NOW...");
-      transitionToEspNow();
-    }
+  // Firmware upload from the browser: show it and never leave Wi-Fi mode in the middle
+  static bool updateShown = false;
+  if (webUpdateRunning && millis() - webUpdateLastDataMs > WEB_UPDATE_STALL_MS) {
+    webUpdateRunning = false;
+    logPrintln("[TRANS] ERROR: OTA Web Update interrupted");
+  }
+  if (updateShown != webUpdateRunning) {
+    updateShown = webUpdateRunning;
+    setLedPattern(updateShown ? LED_OTA_BLINK : LED_WIFI_MODE);
+  }
+  if (isUpdateRunning()) return;
+
+  if (switchRequested) {
+    logPrintln("[TRANS] Switch to ESP-NOW requested from the web page");
+    transitionToEspNow();
+  } else if (!dryRunMode && (long)(millis() - wifiTimeoutExpirationMs) >= 0) {
+    logPrintln("[TRANS] Wi-Fi Mode timeout expired. Auto-switching to ESP-NOW...");
+    transitionToEspNow();
   }
 }
 
+bool isUpdateRunning() {
+  return webUpdateRunning || restartRequested;
+}
+
 void stopWifiWeb() {
+  if (!servicesRunning) return;
+  servicesRunning = false;
   logPrintln("[TRANS] Stopping Web Server & OTA...");
   server.end();
-  // ArduinoOTA does not have a clean end() method on ESP32, but we stop calling handle()
+  ArduinoOTA.end();
 }
 
 void transitionToEspNow() {
   if (currentState == STATE_ESPNOW) return;
 
   stopWifiWeb();
+  switchRequested = false;
+  dryRunMode = false;
 
   logPrintln("[TRANS] Resetting Wi-Fi stack for ESP-NOW...");
+  WiFi.setAutoReconnect(false); // a late reconnect would move the radio to another channel
   WiFi.disconnect(true, true);
   delay(100);
   WiFi.mode(WIFI_OFF);
@@ -668,6 +691,9 @@ void transitionToEspNow() {
   
   currentState = STATE_ESPNOW;
   logPrintln("[TRANS] Transited to ESP-NOW mode successfully.");
+
+  // Both the radio and the way to upload a repair have worked
+  if (wifiWasConnected) healthConfirmFirmware();
 }
 
 void transitionToWifi() {
@@ -686,14 +712,11 @@ void transitionToWifi() {
   loadCustomMacAddress();
   delay(100);
 
-  // Re-enter Wi-Fi – reuse existing setup logic
+  // Re-enter Wi-Fi and disable the automatic timeout so we stay until toggled again
   setupWifiWeb();
-
-  // Disable the automatic timeout so we stay in Wi-Fi until toggled again
   setDryRunMode(true);
-
-  currentState = STATE_WIFI;  // must be set AFTER setupWifiWeb() to reflect actual state
-  logPrintln("[TRANS] Transited to Wi-Fi mode (no timeout – toggled manually).");
+  currentState = STATE_WIFI;
+  logPrintln("[TRANS] WARNING: Wi-Fi mode without timeout, gate commands are only simulated until the button is pressed again");
 }
 
 DeviceState getCurrentState() {

@@ -2,15 +2,19 @@
 #include "config.h"
 #include <stdarg.h>
 #include <deque>
+#include <mutex>
 #include <ArduinoJson.h>
 
 // UART2 configuration
 #define UART2_TX_PIN 17
 #define UART2_RX_PIN 16
 #define UART2_BAUD 115200
+#define UART2_RX_BUFFER_SIZE 2048 // bridges the time when loop() is switching modes
 
 // UART2 instance
 static HardwareSerial uart2(2);
+
+extern TaskHandle_t loopTaskHandle; // Arduino core
 
 // Circular log buffer structures
 struct LogLine {
@@ -24,34 +28,43 @@ static uint32_t logCounter = 0;
 static String currentLineBuffer = "";
 static const size_t MAX_LOG_LINES = 100;
 
+// The web server logs from its own task, so the log buffer and UART2 need a lock
+static std::recursive_mutex logMutex;
+typedef std::lock_guard<std::recursive_mutex> LogLock;
+
 // Forward declaration
 static void handleCompletedLogLine(const String& line);
 
+// Store one complete line and pass it to the gateway
+static void addLogLine(const String& line) {
+  String safeMsg; // only printable ASCII
+  safeMsg.reserve(line.length());
+  for (size_t i = 0; i < line.length(); i++) {
+    if (line[i] >= 32 && line[i] <= 126) safeMsg += line[i];
+  }
+
+  logBuffer.push_back({++logCounter, millis(), safeMsg});
+  if (logBuffer.size() > MAX_LOG_LINES) {
+    logBuffer.pop_front();
+  }
+  handleCompletedLogLine(safeMsg);
+}
+
 // Internal helper to buffer printed text into complete lines
 static void bufferLogText(const String& text) {
+  LogLock lock(logMutex);
+
+  // Only the main loop may build a line from several calls. Text from other tasks is
+  // always a line of its own, otherwise it would end up inside an unfinished one.
+  if (xTaskGetCurrentTaskHandle() != loopTaskHandle) {
+    addLogLine(text);
+    return;
+  }
+
   for (size_t i = 0; i < text.length(); i++) {
     char c = text[i];
     if (c == '\n') {
-      // Clean up log message (only keep printable ASCII 32-126)
-      String safeMsg = "";
-      for (size_t j = 0; j < currentLineBuffer.length(); j++) {
-        char ch = currentLineBuffer[j];
-        if (ch >= 32 && ch <= 126) {
-          safeMsg += ch;
-        }
-      }
-      
-      LogLine entry;
-      entry.id = ++logCounter;
-      entry.timestampMs = millis();
-      entry.message = safeMsg;
-      logBuffer.push_back(entry);
-      if (logBuffer.size() > MAX_LOG_LINES) {
-        logBuffer.pop_front();
-      }
-      
-      handleCompletedLogLine(safeMsg);
-      
+      addLogLine(currentLineBuffer);
       currentLineBuffer = "";
     } else if (c != '\r') {
       currentLineBuffer += c;
@@ -64,6 +77,7 @@ void setupLogger() {
   Serial.begin(115200);
   
   // Initialize UART2 for MQTT module communication
+  uart2.setRxBufferSize(UART2_RX_BUFFER_SIZE); // must come before begin()
   uart2.begin(UART2_BAUD, SERIAL_8N1, UART2_RX_PIN, UART2_TX_PIN);
   
   // Wait a bit for serial ports to stabilize
@@ -73,6 +87,7 @@ void setupLogger() {
 void sendGatewayMessage(const JsonDocument& doc) {
   String out;
   serializeJson(doc, out);
+  LogLock lock(logMutex);
   uart2.println(out);
 }
 
@@ -223,6 +238,8 @@ HardwareSerial& getUART2() {
 String getLogsJson() {
   JsonDocument doc;
   JsonArray logArray = doc.to<JsonArray>();
+
+  LogLock lock(logMutex);
   
   for (const auto& log : logBuffer) {
     JsonObject obj = logArray.add<JsonObject>();
@@ -249,5 +266,6 @@ String getLogsJson() {
 }
 
 void clearLogBuffer() {
+  LogLock lock(logMutex);
   logBuffer.clear();
 }

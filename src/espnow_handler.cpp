@@ -8,69 +8,52 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <Preferences.h>
+#include "health.h"
+#include "mac_address.h"
 
 // Define LED_BUILTIN for ESP32 (not defined by default)
 #ifndef LED_BUILTIN
 #define LED_BUILTIN 2
 #endif
 
-#define MAX_PEERS 20
+#define ESPNOW_CHANNEL 1      // the relay listens on channel 1
+#define RADIO_QUEUE_LENGTH 8
 #define NVS_NAMESPACE "espnow_gw"
 #define NVS_MAC_KEY "custom_mac"
 
 // NVS storage
 static Preferences preferences;
 
-// Peer management
-static uint8_t peerList[MAX_PEERS][6];
-static uint8_t peerCount = 0;
+// The radio callbacks run in the Wi-Fi task, which must not be held up. They only store the
+// event here, handleEspNow() does the work in the main loop.
+struct RadioEvent {
+  enum Kind : uint8_t { RECEIVED, SENT_OK, SENT_FAILED } kind;
+  uint8_t mac[6];
+  uint8_t length;
+  uint8_t data[ESP_NOW_MAX_DATA_LEN];
+};
+static QueueHandle_t radioQueue = nullptr;
+static volatile uint32_t droppedRadioEvents = 0;
 
-// Message buffer for ESP-NOW
-static byte espNowMessageBuffer[251];
-
-// Helper function to convert hex string to byte array
-static void charToByteArray(const char* charArray, uint8_t* byteArray) {
-  for (int i = 0; i < 6; i++) {
-    char hex[3];
-    hex[0] = charArray[i * 2];
-    hex[1] = charArray[i * 2 + 1];
-    hex[2] = '\0';
-    byteArray[i] = strtol(hex, NULL, 16);
-  }
+void setupEspNowQueue() {
+  radioQueue = xQueueCreate(RADIO_QUEUE_LENGTH, sizeof(RadioEvent));
 }
 
-// Helper function to add a peer if not already in the list
+// Helper function to add a peer if ESP-NOW does not know it yet
 static bool addPeerIfNeeded(const uint8_t* peerAddress) {
-  // Check if peer already exists
-  for (int i = 0; i < peerCount; i++) {
-    if (memcmp(peerList[i], peerAddress, 6) == 0) {
-      return true; // Already exists
-    }
-  }
-  
-  // Check if peer list is full
-  if (peerCount >= MAX_PEERS) {
-    logPrintln("[TRANS] ERROR: Peer list full (max 20 peers)");
-    return false;
-  }
-  
-  // Add new peer (ESP32 API)
+  if (esp_now_is_peer_exist(peerAddress)) return true;
+
   esp_now_peer_info_t peerInfo = {};
   memcpy(peerInfo.peer_addr, peerAddress, 6);
   peerInfo.channel = 0;  // Use current channel
+  peerInfo.ifidx = WIFI_IF_STA;
   peerInfo.encrypt = false;
-  
-  esp_err_t addPeerResult = esp_now_add_peer(&peerInfo);
-  if (addPeerResult != ESP_OK) {
-    logPrint("[TRANS] ERROR: Failed to add peer, code: ");
-    logPrintln(addPeerResult);
+
+  esp_err_t result = esp_now_add_peer(&peerInfo);
+  if (result != ESP_OK) {
+    logPrintf("[TRANS] ERROR: Failed to add peer: %s\n", esp_err_to_name(result));
     return false;
   }
-  
-  // Track in our list
-  memcpy(peerList[peerCount], peerAddress, 6);
-  peerCount++;
-  
   logPrintln("[TRANS] New peer added");
   return true;
 }
@@ -84,6 +67,12 @@ bool setupEspNow() {
     logPrintln("[TRANS] Setting WiFi mode to STA...");
     WiFi.mode(WIFI_STA);
     delay(100);
+  }
+
+  WiFi.setSleep(false); // keep the receiver on, otherwise replies can be missed
+  esp_err_t channelResult = esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (channelResult != ESP_OK) {
+    logPrintf("[TRANS] ERROR: Failed to set radio channel: %s\n", esp_err_to_name(channelResult));
   }
 
   // Init ESP-NOW with retry logic (ESP32 API)
@@ -118,6 +107,7 @@ bool setupEspNow() {
     // Blink LED rapidly to indicate error
     pinMode(LED_BUILTIN, OUTPUT);
     while (millis() - initStartTime < INIT_RETRY_TIMEOUT_MS) {
+      healthFeedWatchdog();
       digitalWrite(LED_BUILTIN, LOW);
       delay(100);
       digitalWrite(LED_BUILTIN, HIGH);
@@ -139,7 +129,10 @@ bool setupEspNow() {
 
 void sendEspNowMessage(const char* macAddress, JsonObject messageObj) {
   uint8_t peerAddress[6];
-  charToByteArray(macAddress, peerAddress);
+  if (!parseMacAddress(macAddress, peerAddress)) {
+    logPrintln("[TRANS] ERROR: Invalid 'to' field - must be 12 hex characters");
+    return;
+  }
   
   // Add peer if needed
   if (!addPeerIfNeeded(peerAddress)) {
@@ -159,62 +152,105 @@ void sendEspNowMessage(const char* macAddress, JsonObject messageObj) {
   uint8_t dataBytes[250];
   int length = messageToByteArray(dataStr.c_str(), dataBytes, ENABLE_ENCRYPTION);
   
-  if (length > 0) {
-    logPrint("[TRANS] Sending ");
-    logMessageToSerial(dataBytes, length, ENABLE_ENCRYPTION);
-    
-    esp_err_t sendResult = esp_now_send(peerAddress, dataBytes, length);
-    if (sendResult != ESP_OK) {
-      logPrint("[TRANS] ERROR: esp_now_send failed with code: ");
-      logPrintln(sendResult);
-    } else {
-      triggerLedFlash();
-    }
+  if (length <= 0) return; // already logged
+
+  // Sent once and never repeated: a duplicate push would reverse the gate
+  esp_err_t sendResult = esp_now_send(peerAddress, dataBytes, length);
+  if (sendResult != ESP_OK) {
+    logPrintf("[TRANS] ERROR: esp_now_send failed: %s\n", esp_err_to_name(sendResult));
+    return;
   }
+  triggerLedFlash();
+  logPrintf("[TRANS] Sending %d bytes to %s\n", length, macAddress);
 }
 
 uint8_t getEspNowPeerCount() {
-  return peerCount;
+  esp_now_peer_num_t count = {};
+  return esp_now_get_peer_num(&count) == ESP_OK ? count.total_num : 0;
 }
 
-// Callback when data is sent (ESP32 signature)
+static void queueRadioEvent(const RadioEvent& event) {
+  if (radioQueue == nullptr || xQueueSend(radioQueue, &event, 0) != pdTRUE) {
+    droppedRadioEvents++;
+  }
+}
+
+// Callback when data is sent (ESP32 signature). Runs in the Wi-Fi task.
 void onEspNowDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
-  char macStr[13];
-  sprintf(macStr, "%02X%02X%02X%02X%02X%02X", mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]);
-  if (status == ESP_NOW_SEND_SUCCESS) {
-    logPrintf("[PEER:%s] Last espnow send status: Delivery success\n", macStr);
-  } else {
-    logPrintf("[PEER:%s] ERROR: Last espnow send status: Delivery fail\n", macStr);
-  }
+  RadioEvent event = {};
+  event.kind = status == ESP_NOW_SEND_SUCCESS ? RadioEvent::SENT_OK : RadioEvent::SENT_FAILED;
+  memcpy(event.mac, mac_addr, 6);
+  queueRadioEvent(event);
 }
 
-// Callback when data is received (ESP32 Arduino 2.x/3.x signature)
+// Callback when data is received (ESP32 Arduino 2.x signature). Runs in the Wi-Fi task.
 void onEspNowDataReceived(const uint8_t *mac, const uint8_t *data, int len) {
+  if (len <= 0 || len > ESP_NOW_MAX_DATA_LEN) return;
+  RadioEvent event = {};
+  event.kind = RadioEvent::RECEIVED;
+  memcpy(event.mac, mac, 6);
+  event.length = (uint8_t)len;
+  memcpy(event.data, data, len);
+  queueRadioEvent(event);
+}
+
+static void handleReceivedMessage(RadioEvent& event, const char* macStr) {
   triggerLedFlash();
-  memcpy(espNowMessageBuffer, data, len);
-  
-  char macStr[13];
-  sprintf(macStr, "%02X%02X%02X%02X%02X%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-  
-  logPrintf("[PEER:%s] From esp-now received %d bytes\n", macStr, len);
-  
+  logPrintf("[PEER:%s] From esp-now received %d bytes\n", macStr, event.length);
+
+  char text[ESP_NOW_MAX_DATA_LEN + 1];
   if (ENABLE_ENCRYPTION) {
-    inPlaceDecrypt(espNowMessageBuffer, len);
-  } else {
-    // Ensure null termination if encryption is disabled
-    if (len < (int)sizeof(espNowMessageBuffer)) {
-      espNowMessageBuffer[len] = '\0';
-    } else {
-      espNowMessageBuffer[sizeof(espNowMessageBuffer) - 1] = '\0';
+    if (!aes_decrypt(event.data, event.length, text)) {
+      logPrintf("[PEER:%s] WARNING: Ignored, too short for an encrypted message\n", macStr);
+      return;
     }
+  } else {
+    memcpy(text, event.data, event.length);
+    text[event.length] = '\0';
   }
-  
+
+  // Any ESP-NOW device in range can send here. Without the right key the result is garbage,
+  // which must not reach the serial link.
+  JsonDocument content;
+  if (deserializeJson(content, text)) {
+    logPrintf("[PEER:%s] WARNING: Ignored, not a valid message (wrong key?)\n", macStr);
+    return;
+  }
+
   // Construct data message to gateway
   JsonDocument outDoc;
   outDoc["type"] = "data";
   outDoc["mac"] = macStr;
-  outDoc["message"] = serialized((char*)espNowMessageBuffer);
+  outDoc["message"] = content;
   sendGatewayMessage(outDoc);
+}
+
+void handleEspNow() {
+  if (radioQueue == nullptr) return;
+
+  static uint32_t reportedDrops = 0;
+  if (droppedRadioEvents != reportedDrops) {
+    reportedDrops = droppedRadioEvents;
+    logPrintf("[TRANS] WARNING: radio queue full, %u events lost since boot\n", (unsigned)reportedDrops);
+  }
+
+  RadioEvent event;
+  while (xQueueReceive(radioQueue, &event, 0) == pdTRUE) {
+    char macStr[13];
+    snprintf(macStr, sizeof(macStr), "%02X%02X%02X%02X%02X%02X", event.mac[0], event.mac[1], event.mac[2],
+             event.mac[3], event.mac[4], event.mac[5]);
+    switch (event.kind) {
+      case RadioEvent::RECEIVED:
+        handleReceivedMessage(event, macStr);
+        break;
+      case RadioEvent::SENT_OK:
+        logPrintf("[PEER:%s] Last espnow send status: Delivery success\n", macStr);
+        break;
+      case RadioEvent::SENT_FAILED:
+        logPrintf("[PEER:%s] ERROR: Last espnow send status: Delivery fail\n", macStr);
+        break;
+    }
+  }
 }
 
 // Set a custom MAC address and save to NVS

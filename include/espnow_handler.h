@@ -5,6 +5,12 @@
 #include <ArduinoJson.h>
 #include <esp_now.h>
 
+// Create the queue for radio events. Call once in setup().
+void setupEspNowQueue();
+
+// Process received messages and delivery results - call every loop() iteration
+void handleEspNow();
+
 // Initialize ESP-NOW with error handling and auto-reboot on failure
 // Returns true if initialization was successful
 bool setupEspNow();

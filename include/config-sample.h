@@ -17,7 +17,7 @@
 // Default: 60 seconds (60000 ms)
 #define INIT_RETRY_TIMEOUT_MS 60000
 
-// Software watchdog timeout in seconds
+// Hardware watchdog timeout in seconds
 // The device will reboot if loop() doesn't execute within this time
 #define WATCHDOG_TIMEOUT_S 30
 
@@ -32,7 +32,7 @@
 #define BUTTON_PIN 33             // GPIO33
 #define BUTTON_LONG_PRESS_MS 5000 // Hold >5 s to trigger a reboot
 
-#define SW_VERSION "0.2"
+#define SW_VERSION "0.3"
 
 // LED Configuration
 #define LED_PIN 2             // GPIO pin for the built-in LED (default is 2)

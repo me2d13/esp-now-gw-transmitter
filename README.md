@@ -22,7 +22,7 @@ MQTT Broker ←→ [esp-now-gw-mqtt] ←(serial)→ [esp-now-gw-transmitter] ←
 - **Message Validation**: Comprehensive JSON validation before processing.
 
 ### Wi-Fi Startup & Maintenance Mode
-- **Wi-Fi Boot Phase**: Connects to your local Wi-Fi network at boot (using credentials in `config.h`) for a setup period (default: 3 minutes) before starting ESP-NOW.
+- **Wi-Fi Boot Phase**: Connects to your local Wi-Fi network at boot (using credentials in `config.h`) for a setup period (default: 3 minutes) before starting ESP-NOW. A real gate command (`push` or `state`) ends this period early, so the gate works right after power-on.
 - **Web UI Dashboard**: Serves a self-contained, responsive, dark-mode status page at the device's IP. Shows uptime, free memory, MAC address, active peers, and a dynamic countdown timer.
 - **Stay in Wi-Fi / Dry Run Mode**: A toggle in the Web UI pauses the countdown timer to stay in Wi-Fi mode indefinitely. While in Wi-Fi mode, ESP-NOW acts in "Dry Run" mode where serial commands are logged as simulations but not transmitted, allowing easy debugging.
 - **Circular Memory Logger**: Captures and buffers the last 100 log lines with relative boot-time timestamps (`HH:MM:SS.mmm`), accessible directly in the Web UI.
@@ -32,7 +32,10 @@ MQTT Broker ←→ [esp-now-gw-mqtt] ←(serial)→ [esp-now-gw-transmitter] ←
 
 ### Robustness Features
 - **Auto-Recovery**: Automatically reboots if ESP-NOW initialization fails.
-- **Software Watchdog**: Monitors loop execution and reboots if the system hangs. The watchdog is automatically fed during OTA flashes to prevent accidental reboots.
+- **Hardware Watchdog**: The chip restarts if the main loop stops for `WATCHDOG_TIMEOUT_S`.
+- **Restart Diagnostics**: The reset reason (including "supply voltage too low") and any saved crash are logged at boot. The `ping` command also returns the last reset reason.
+- **OTA Safety**: New firmware is confirmed only after Wi-Fi connected **and** ESP-NOW started. Until `New firmware confirmed` appears in the log, a restart brings back the previous version, so do not cut the power right after an upload.
+- **No Repeats**: Each command is sent over ESP-NOW once. A duplicate push would reverse the gate.
 - **Error Handling**: Validates all ESP-NOW API calls with detailed error reporting.
 - **Non-blocking Operation**: LED status blinking and all operations are non-blocking.
 - **Buffer Management**: Proper buffer clearing to prevent data corruption.
@@ -89,13 +92,16 @@ Messages received on serial must be JSON formatted with the following structure:
 
 ### ESP-NOW → Serial (Outgoing)
 
-Messages received via ESP-NOW are forwarded to serial with the `DATA:` prefix:
+Every line sent to the gateway is one JSON object. The `type` field tells what it is:
 
-```
-DATA:{"mac":"ECFABC2FE867","message":{"status":"ok"}}
-```
+| `type` | Content |
+|---|---|
+| `data` | message received via ESP-NOW, e.g. `{"type":"data","mac":"ECFABC2FE867","message":{"status":"ok"}}` |
+| `log` | log line with `from`, `level` and `message` |
+| `response` | result of a command such as `ping` |
+| `heartbeat` | sent every `HEART_BEAT_S` seconds |
 
-Any serial output without the `DATA:` prefix is considered a log message.
+ESP-NOW messages that cannot be decrypted into valid JSON are logged and dropped.
 
 ### Command Messages
 
@@ -170,13 +176,13 @@ Edit `include/config.h` to customize:
 ### Device Identity
 ```cpp
 #define WHO_AM_I "ESP32-ESPNOW-GW-TRANS"  // Device identifier
-#define SW_VERSION "0.2"                  // Software version
+#define SW_VERSION "0.3"                  // Software version
 ```
 
 ### Robustness Settings
 ```cpp
 #define INIT_RETRY_TIMEOUT_MS 60000  // Wait time before reboot on init failure (default: 60s)
-#define WATCHDOG_TIMEOUT_S 30        // Software watchdog timeout (default: 30s)
+#define WATCHDOG_TIMEOUT_S 30        // Hardware watchdog timeout (default: 30s)
 ```
 
 ## Building and Uploading
@@ -197,7 +203,11 @@ pio run -t upload -e ota
 pio device monitor
 ```
 
-Default upload port is `COM6` (configure in `platformio.ini`).
+Default upload port is `COM6` (configure in `platformio.ini`). It may belong to another board, so check Device Manager and use `--upload-port COMx` if needed.
+
+For an OTA upload, press the button briefly (LED 0 turns blue) and wait until `http://192.168.40.51` responds. After the upload the device restarts and returns to ESP-NOW mode by itself after 3 minutes.
+
+The hardware-independent parts have tests that run on a PC, see the command at the top of `test/host/test_logic.cpp`.
 
 ## LED Indicators
 
@@ -275,6 +285,7 @@ No external resistor is needed — GPIO33 uses the ESP32's internal pull-up. The
 ### Mode Toggle Behaviour
 
 - When toggling **into Wi-Fi** mode, the Wi-Fi timeout timer is **disabled** (dry-run mode). The device stays in Wi-Fi indefinitely until the button is pressed again. This is intentional — you triggered it manually, so it should not auto-switch back.
+- While in this mode **the gate cannot be controlled through the gateway**: commands are only simulated. Press the button again when you are done.
 - When toggling **into ESP-NOW** mode, Wi-Fi and the web server are cleanly shut down before ESP-NOW is initialised.
 - In both directions the **custom MAC address** is re-applied from NVS before the new mode starts, so peers that have the MAC hardcoded continue to work.
 
@@ -306,7 +317,7 @@ If ESP-NOW fails to initialize:
 ### Runtime Errors
 - **Watchdog timeout**: If loop() doesn't execute within `WATCHDOG_TIMEOUT_S`, device reboots
 - **Invalid JSON**: Logged and ignored, device continues operation
-- **Peer list full**: Error logged when attempting to add more than 20 peers
+- **Peer list full**: ESP-NOW allows 20 peers, further ones are rejected and logged
 - **Send failures**: ESP-NOW send errors are logged with error codes
 
 ## Serial Communication
@@ -334,6 +345,8 @@ GPIO16 (RX)      <------  TX
 GND              ------>  GND
 ```
 
+**Power**: Give each board its own USB supply and do not connect their 5 V pins. Powering the second board through the first was unreliable.
+
 **Important**: Cross the TX/RX lines - TX on ESP32 connects to RX on MQTT module and vice versa.
 
 ## Dependencies
@@ -345,6 +358,15 @@ GND              ------>  GND
 - **FastLED** (v3.9.0+) - WS2812B RGB LED strip control
 
 ## Changelog
+
+### v0.3
+- Fixed sending after a round trip through Wi-Fi mode (the peer list was not renewed).
+- Fixed memory corruption risk: radio callbacks and web handlers no longer work on shared data from other tasks.
+- Gate commands work during the start-up Wi-Fi period.
+- Hardware watchdog instead of a check inside the loop it was watching.
+- Encryption uses the hardware random generator; before, the sequence could repeat after a restart.
+- Wi-Fi connects in the background, the radio channel is set explicitly, serial buffer is larger.
+- Reset reason, saved crash report and OTA rollback.
 
 ### v0.2
 - Added Wi-Fi Boot / Maintenance mode at startup.

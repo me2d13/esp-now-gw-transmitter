@@ -40,6 +40,10 @@ void setupButton() {
 }
 
 static void onShortPress() {
+  if (isUpdateRunning()) {
+    logPrintln("[BTN] Ignored, firmware update in progress");
+    return;
+  }
   DeviceState state = getCurrentState();
   if (state == STATE_ESPNOW) {
     logPrintln("[BTN] Short press – switching to Wi-Fi mode");
